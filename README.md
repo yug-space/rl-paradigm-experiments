@@ -4,7 +4,7 @@ Four post-training algorithms in one small PyTorch codebase. The student generat
 
 ![Four teacher branches feeding one student training loop](docs/distillation-loop.png)
 
-[Editable Excalidraw](docs/distillation-loop.excalidraw) · [Research notes](docs/research.md) · [X thread draft](docs/thread.txt)
+[Editable Excalidraw](docs/distillation-loop.excalidraw) · [Research notes](docs/research.md) · [Illustrated X thread](docs/illustrated-thread.md) · [Copy-ready posts](docs/thread.txt)
 
 ## Run it
 
