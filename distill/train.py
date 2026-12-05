@@ -71,6 +71,12 @@ def distill_loss(student, teacher, prefix, teacher_prefix, completion, objective
     return objective(score(student, prefix, completion), teacher_logits)
 
 
+@torch.no_grad()
+def update_ema(teacher, student, decay):
+    for teacher_param, student_param in zip(teacher.parameters(), student.parameters()):
+        teacher_param.lerp_(student_param, 1.0 - decay)
+
+
 def run(args):
     torch.set_num_threads(args.threads)
     torch.manual_seed(args.seed)
@@ -88,6 +94,7 @@ def run(args):
         rng.manual_seed(args.seed + 1)
         rollout_rng = torch.Generator(device=args.device).manual_seed(args.seed + 3)
         model = copy.deepcopy(base)
+        ema = freeze(copy.deepcopy(model)) if method == "sdpo" else None
         optimizer = torch.optim.AdamW(model.parameters(), lr=0.001)
         start = time.perf_counter()
         for _ in range(args.steps):
@@ -99,10 +106,15 @@ def run(args):
                 completion = rollout(model, prefix, rollout_rng)
                 if method == "opd":
                     loss = distill_loss(model, teacher, prefix, prefix, completion, reverse_kl)
-                else:
+                elif method == "opsd":
                     privileged = reference_prompt(rows, targets)
                     loss = distill_loss(model, model, prefix, privileged, completion, js_divergence)
+                else:
+                    feedback = feedback_prompt(rows, targets, completion)
+                    loss = distill_loss(model, ema, prefix, feedback, completion, reverse_kl)
             update(model, optimizer, loss)
+            if ema is not None:
+                update_ema(ema, model, args.ema_decay)
         if args.device == "cuda":
             torch.cuda.synchronize()
         elapsed = time.perf_counter() - start
@@ -115,9 +127,10 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--method", nargs="+", choices=["sft", "opd", "opsd"], default=["sft"])
+    parser.add_argument("--method", nargs="+", choices=["sft", "opd", "opsd", "sdpo"], default=["sft"])
     parser.add_argument("--steps", type=int, default=200)
     parser.add_argument("--teacher-steps", type=int, default=480)
+    parser.add_argument("--ema-decay", type=float, default=0.99)
     parser.add_argument("--warmup", type=int, default=240)
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--threads", type=int, default=2)
@@ -127,6 +140,8 @@ def main():
     for name in ("steps", "teacher_steps", "warmup", "batch_size", "threads"):
         if getattr(args, name) < 1:
             parser.error(f"--{name.replace('_', '-')} must be positive")
+    if not 0 <= args.ema_decay < 1:
+        parser.error("--ema-decay must be in [0, 1)")
     run(args)
 
 
