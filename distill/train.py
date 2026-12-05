@@ -8,6 +8,7 @@ import time
 import torch
 from torch.nn import functional as F
 
+from .objectives import reverse_kl
 from .model import Decoder, rollout, score
 from .task import ADD, MUL, DOMAINS, dataset, draw, feedback_prompt, prompt, reference_prompt
 
@@ -50,6 +51,26 @@ def evaluate(model, rows, targets):
     }
 
 
+@torch.no_grad()
+def freeze(model):
+    return model.requires_grad_(False).eval()
+
+
+def fit_teacher(base, rows, targets, steps, size, rng):
+    teacher = copy.deepcopy(base)
+    optimizer = torch.optim.AdamW(teacher.parameters(), lr=0.002)
+    for _ in range(steps):
+        batch, answers = draw(rows, targets, size, rng)
+        update(teacher, optimizer, supervised(teacher, prompt(batch), answers))
+    return freeze(teacher)
+
+
+def opd_loss(student, teacher, prefix, completion):
+    with torch.no_grad():
+        teacher_logits = score(teacher, prefix, completion)
+    return reverse_kl(score(student, prefix, completion), teacher_logits)
+
+
 def run(args):
     torch.set_num_threads(args.threads)
     torch.manual_seed(args.seed)
@@ -58,14 +79,25 @@ def run(args):
     base = Decoder().to(args.device)
     warmup(base, train_rows, train_targets, args.warmup, args.batch_size, rng)
     baseline = evaluate(base, eval_rows, eval_targets)
+    teacher = None
+    if "opd" in args.method:
+        teacher_rng = torch.Generator(device=args.device).manual_seed(args.seed + 2)
+        teacher = fit_teacher(base, train_rows, train_targets, args.teacher_steps,
+                              args.batch_size, teacher_rng)
     for method in args.method:
         rng.manual_seed(args.seed + 1)
+        rollout_rng = torch.Generator(device=args.device).manual_seed(args.seed + 3)
         model = copy.deepcopy(base)
         optimizer = torch.optim.AdamW(model.parameters(), lr=0.001)
         start = time.perf_counter()
         for _ in range(args.steps):
             rows, targets = draw(train_rows, train_targets, args.batch_size, rng)
-            loss = supervised(model, prompt(rows), targets)
+            prefix = prompt(rows)
+            if method == "sft":
+                loss = supervised(model, prefix, targets)
+            else:
+                completion = rollout(model, prefix, rollout_rng)
+                loss = opd_loss(model, teacher, prefix, completion)
             update(model, optimizer, loss)
         if args.device == "cuda":
             torch.cuda.synchronize()
@@ -79,15 +111,16 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--method", nargs="+", choices=["sft"], default=["sft"])
+    parser.add_argument("--method", nargs="+", choices=["sft", "opd"], default=["sft"])
     parser.add_argument("--steps", type=int, default=200)
+    parser.add_argument("--teacher-steps", type=int, default=480)
     parser.add_argument("--warmup", type=int, default=240)
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--threads", type=int, default=2)
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
     args = parser.parse_args()
-    for name in ("steps", "warmup", "batch_size", "threads"):
+    for name in ("steps", "teacher_steps", "warmup", "batch_size", "threads"):
         if getattr(args, name) < 1:
             parser.error(f"--{name.replace('_', '-')} must be positive")
     run(args)
