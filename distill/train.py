@@ -8,9 +8,10 @@ import time
 import torch
 from torch.nn import functional as F
 
-from .objectives import js_divergence, reverse_kl
+from .experts import routed_loss, train_experts
 from .model import Decoder, rollout, score
-from .task import ADD, MUL, DOMAINS, dataset, draw, feedback_prompt, prompt, reference_prompt
+from .objectives import js_divergence, reverse_kl
+from .task import ADD, DOMAINS, MOD, MUL, dataset, draw, feedback_prompt, prompt, reference_prompt
 
 
 def update(model, optimizer, loss):
@@ -34,7 +35,7 @@ def warmup(model, rows, targets, steps, size, rng):
         elif i % 4 == 2:
             prefix = reference_prompt(batch, answers)
         else:
-            attempts = torch.randint(11, answers.shape, device=answers.device, generator=rng)
+            attempts = torch.randint(MOD, answers.shape, device=answers.device, generator=rng)
             prefix = feedback_prompt(batch, answers, attempts)
         update(model, optimizer, supervised(model, prefix, answers))
 
@@ -85,11 +86,25 @@ def run(args):
     base = Decoder().to(args.device)
     warmup(base, train_rows, train_targets, args.warmup, args.batch_size, rng)
     baseline = evaluate(base, eval_rows, eval_targets)
+    sources = {}
+    source_metrics = {}
     teacher = None
+    experts = None
     if "opd" in args.method:
         teacher_rng = torch.Generator(device=args.device).manual_seed(args.seed + 2)
         teacher = fit_teacher(base, train_rows, train_targets, args.teacher_steps,
                               args.batch_size, teacher_rng)
+        source_metrics["opd"] = evaluate(teacher, eval_rows, eval_targets)
+    if "mopd" in args.method:
+        expert_rng = torch.Generator(device=args.device).manual_seed(args.seed + 4)
+        experts = train_experts(base, train_rows, train_targets, args.expert_steps,
+                                args.batch_size, expert_rng, update)
+        source_metrics["mopd"] = {
+            name: evaluate(experts[op], eval_rows, eval_targets)[name]
+            for name, op in zip(DOMAINS, (ADD, MUL))
+        }
+    sources["opd"] = args.teacher_steps
+    sources["mopd"] = 2 * args.expert_steps
     for method in args.method:
         rng.manual_seed(args.seed + 1)
         rollout_rng = torch.Generator(device=args.device).manual_seed(args.seed + 3)
@@ -109,9 +124,11 @@ def run(args):
                 elif method == "opsd":
                     privileged = reference_prompt(rows, targets)
                     loss = distill_loss(model, model, prefix, privileged, completion, js_divergence)
-                else:
+                elif method == "sdpo":
                     feedback = feedback_prompt(rows, targets, completion)
                     loss = distill_loss(model, ema, prefix, feedback, completion, reverse_kl)
+                else:
+                    loss = routed_loss(model, experts, rows, prefix, completion)
             update(model, optimizer, loss)
             if ema is not None:
                 update_ema(ema, model, args.ema_decay)
@@ -121,15 +138,19 @@ def run(args):
         print(json.dumps({"method": method, "seed": args.seed, "device": args.device,
                           "eval_examples": len(eval_rows), "steps": args.steps,
                           "batch_size": args.batch_size, "warmup_steps": args.warmup,
-                          "post_training_seconds": round(elapsed, 4), "before": baseline,
+                          "student_update_seconds": round(elapsed, 4), "before": baseline,
+                          "student_rollout_tokens": 2 * args.steps * args.batch_size if method != "sft" else 0,
+                          "teacher_preparation_steps": sources.get(method, 0),
+                          "teacher_eval": source_metrics.get(method),
                           "after": evaluate(model, eval_rows, eval_targets)}), flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--method", nargs="+", choices=["sft", "opd", "opsd", "sdpo"], default=["sft"])
+    parser.add_argument("--method", nargs="+", choices=["sft", "opd", "opsd", "sdpo", "mopd"], default=["sft"])
     parser.add_argument("--steps", type=int, default=200)
     parser.add_argument("--teacher-steps", type=int, default=480)
+    parser.add_argument("--expert-steps", type=int, default=160)
     parser.add_argument("--ema-decay", type=float, default=0.99)
     parser.add_argument("--warmup", type=int, default=240)
     parser.add_argument("--batch-size", type=int, default=64)
@@ -137,7 +158,7 @@ def main():
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
     args = parser.parse_args()
-    for name in ("steps", "teacher_steps", "warmup", "batch_size", "threads"):
+    for name in ("steps", "teacher_steps", "expert_steps", "warmup", "batch_size", "threads"):
         if getattr(args, name) < 1:
             parser.error(f"--{name.replace('_', '-')} must be positive")
     if not 0 <= args.ema_decay < 1:
