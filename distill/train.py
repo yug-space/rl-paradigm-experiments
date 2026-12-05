@@ -1,0 +1,97 @@
+"""Shared initialization and an off-policy supervised baseline."""
+
+import argparse
+import copy
+import json
+import time
+
+import torch
+from torch.nn import functional as F
+
+from .model import Decoder, rollout, score
+from .task import ADD, MUL, DOMAINS, dataset, draw, feedback_prompt, prompt, reference_prompt
+
+
+def update(model, optimizer, loss):
+    optimizer.zero_grad()
+    loss.backward()
+    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+    optimizer.step()
+
+
+def supervised(model, prefix, targets):
+    return F.cross_entropy(score(model, prefix, targets).flatten(0, 1), targets.flatten())
+
+
+def warmup(model, rows, targets, steps, size, rng):
+    optimizer = torch.optim.AdamW(model.parameters(), lr=0.003)
+    for i in range(steps):
+        batch, answers = draw(rows, targets, size, rng)
+        # Teach the tiny decoder the three prompt formats without using holdout.
+        if i % 4 < 2:
+            prefix = prompt(batch)
+        elif i % 4 == 2:
+            prefix = reference_prompt(batch, answers)
+        else:
+            attempts = torch.randint(11, answers.shape, device=answers.device, generator=rng)
+            prefix = feedback_prompt(batch, answers, attempts)
+        update(model, optimizer, supervised(model, prefix, answers))
+
+
+@torch.no_grad()
+def evaluate(model, rows, targets):
+    predictions = torch.cat([rollout(model, prompt(part)) for part in rows.split(128)])
+    correct = predictions == targets
+    return {
+        "exact": correct.all(dim=1).float().mean().item(),
+        "final": correct[:, -1].float().mean().item(),
+        **{name: correct[rows[:, 0] == op].all(dim=1).float().mean().item()
+           for name, op in zip(DOMAINS, (ADD, MUL))},
+    }
+
+
+def run(args):
+    torch.set_num_threads(args.threads)
+    torch.manual_seed(args.seed)
+    rng = torch.Generator(device=args.device).manual_seed(args.seed)
+    train_rows, train_targets, eval_rows, eval_targets = dataset(torch.device(args.device))
+    base = Decoder().to(args.device)
+    warmup(base, train_rows, train_targets, args.warmup, args.batch_size, rng)
+    baseline = evaluate(base, eval_rows, eval_targets)
+    for method in args.method:
+        rng.manual_seed(args.seed + 1)
+        model = copy.deepcopy(base)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=0.001)
+        start = time.perf_counter()
+        for _ in range(args.steps):
+            rows, targets = draw(train_rows, train_targets, args.batch_size, rng)
+            loss = supervised(model, prompt(rows), targets)
+            update(model, optimizer, loss)
+        if args.device == "cuda":
+            torch.cuda.synchronize()
+        elapsed = time.perf_counter() - start
+        print(json.dumps({"method": method, "seed": args.seed, "device": args.device,
+                          "eval_examples": len(eval_rows), "steps": args.steps,
+                          "batch_size": args.batch_size, "warmup_steps": args.warmup,
+                          "post_training_seconds": round(elapsed, 4), "before": baseline,
+                          "after": evaluate(model, eval_rows, eval_targets)}), flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--method", nargs="+", choices=["sft"], default=["sft"])
+    parser.add_argument("--steps", type=int, default=200)
+    parser.add_argument("--warmup", type=int, default=240)
+    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--threads", type=int, default=2)
+    parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
+    args = parser.parse_args()
+    for name in ("steps", "warmup", "batch_size", "threads"):
+        if getattr(args, name) < 1:
+            parser.error(f"--{name.replace('_', '-')} must be positive")
+    run(args)
+
+
+if __name__ == "__main__":
+    main()
