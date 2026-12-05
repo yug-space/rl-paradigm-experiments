@@ -8,7 +8,7 @@ import time
 import torch
 from torch.nn import functional as F
 
-from .objectives import reverse_kl
+from .objectives import js_divergence, reverse_kl
 from .model import Decoder, rollout, score
 from .task import ADD, MUL, DOMAINS, dataset, draw, feedback_prompt, prompt, reference_prompt
 
@@ -65,10 +65,10 @@ def fit_teacher(base, rows, targets, steps, size, rng):
     return freeze(teacher)
 
 
-def opd_loss(student, teacher, prefix, completion):
+def distill_loss(student, teacher, prefix, teacher_prefix, completion, objective):
     with torch.no_grad():
-        teacher_logits = score(teacher, prefix, completion)
-    return reverse_kl(score(student, prefix, completion), teacher_logits)
+        teacher_logits = score(teacher, teacher_prefix, completion)
+    return objective(score(student, prefix, completion), teacher_logits)
 
 
 def run(args):
@@ -97,7 +97,11 @@ def run(args):
                 loss = supervised(model, prefix, targets)
             else:
                 completion = rollout(model, prefix, rollout_rng)
-                loss = opd_loss(model, teacher, prefix, completion)
+                if method == "opd":
+                    loss = distill_loss(model, teacher, prefix, prefix, completion, reverse_kl)
+                else:
+                    privileged = reference_prompt(rows, targets)
+                    loss = distill_loss(model, model, prefix, privileged, completion, js_divergence)
             update(model, optimizer, loss)
         if args.device == "cuda":
             torch.cuda.synchronize()
@@ -111,7 +115,7 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--method", nargs="+", choices=["sft", "opd"], default=["sft"])
+    parser.add_argument("--method", nargs="+", choices=["sft", "opd", "opsd"], default=["sft"])
     parser.add_argument("--steps", type=int, default=200)
     parser.add_argument("--teacher-steps", type=int, default=480)
     parser.add_argument("--warmup", type=int, default=240)
