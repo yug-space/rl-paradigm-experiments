@@ -1,4 +1,46 @@
-# On-policy distillation from scratch
+# On-policy training experiments
+
+## SmolLM2-135M benchmark
+
+Three Python files run the comparison on a pinned, pretrained SmolLM2 checkpoint.
+
+| File | Contents |
+| --- | --- |
+| [smollm2.py](smollm2.py) | Causal grouped-query attention, rotary embeddings, decoder blocks, pretrained weight loading and LoRA |
+| [methods.py](methods.py) | Modular arithmetic tasks, reward and distillation objectives, rollout sampling and exact-match scoring |
+| [pretrained_distill.py](pretrained_distill.py) | CLI, synchronized timings, output-head microbenchmark, adapter export and per-run JSONL |
+
+The student generates an intermediate residue and a final residue. Both must be correct for exact match. The split contains 2,128 training and 534 held-out prompts. The two operations are modular addition and multiplication, followed by addition, all modulo 11. Both output tokens are restricted to an 11-symbol alphabet. The distillation losses compare the full 49,152-token distributions on the student's sampled prefixes.
+
+Use Python 3.11 or later and uv. This command reproduces the evaluation schedule. The first invocation downloads the pinned base weights. Each output directory must be new.
+
+```sh
+for seed in 7 17 27; do
+  uv run pretrained_distill.py --seed "$seed" --output "runs/comparison-$seed" \
+    --methods opd opsd sdpo reinforce rloo grpo mopd sft \
+    --warmup 120 --teacher-steps 120 --expert-steps 64 --steps 80 \
+    --batch-size 16 --eval-batch-size 64
+done
+```
+
+All methods start from the same supervised warm-up for a given seed. Rank-8 adapters train the query and value projections in the final eight attention layers. Each student receives 80 optimizer updates. The default selection includes OPD, OPSD, SDPO, REINFORCE, RLOO and GRPO. The command above also measures the multi-teacher method and the supervised control.
+
+| Method | Signal used for the student update |
+| --- | --- |
+| OPD | Full-vocabulary reverse KL to a separate teacher given 120 extra supervised updates |
+| OPSD | Jensen–Shannon divergence to the same weights given the verified solution |
+| SDPO | Reverse KL to an EMA self-teacher given the first-error correction or a pass signal |
+| REINFORCE | Sample four traces per prompt and weight the log probability of each trace by its reward |
+| RLOO | Subtract the mean reward of the other three traces from each trace's reward |
+| GRPO | Standardize four rewards within each prompt group and apply a clipped token-wise policy ratio, with clip width 0.2 and reference KL coefficient zero |
+| MOPD | Independently train two domain teachers with RLOO for 64 updates each, then route each student trace to the matching teacher |
+| SFT | Cross-entropy against both correct trace tokens |
+
+Reward-based methods receive 0.25 per correct symbol and another 0.5 for an exact trace. GRPO makes two updates on the same sampled group. This gives 40 collection rounds at the 80-update budget. REINFORCE and RLOO each collect 80 fresh groups. The student update count is matched across methods. Rollout counts and supervision budgets vary. [GRPO paper](https://arxiv.org/abs/2402.03300) · [RLOO paper](https://arxiv.org/abs/2402.14740)
+
+Training time includes shared warm-up, method-specific teacher preparation and student updates. Evaluation, weight download, disk writes and the microbenchmark are excluded. The microbenchmark measures a full model forward at two fixed scoring positions, projecting onto all vocabulary entries or just the 11 allowed symbols. It warms both paths, synchronizes the device, alternates order for 16 measurement pairs and records logit differences and greedy action agreement.
+
+## Original tiny Transformer experiment
 
 Four post-training algorithms in one small PyTorch codebase. The student generates its own continuation. Each method changes the teacher or the extra context it uses to score the next token.
 
