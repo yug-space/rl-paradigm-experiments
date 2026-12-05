@@ -55,6 +55,44 @@ Reward-based methods receive 0.25 per correct symbol and another 0.5 for an exac
 
 Training time includes shared warm-up, method-specific teacher preparation and student updates. Evaluation, weight download, disk writes and the microbenchmark are excluded. The microbenchmark measures a full model forward at two fixed scoring positions, projecting onto all vocabulary entries or just the 11 allowed symbols. The dense training ablation changes the output projection used to generate symbols. The scoring and optimization objectives for a given method stay identical across both modes. The microbenchmark warms both paths, synchronizes the device, alternates order for 16 measurement pairs and records logit differences and greedy action agreement.
 
+## Measured results
+
+The experiment ran on an Apple M4 Pro with PyTorch 2.15.0 and MPS. All ten methods ran on the same 534 held-out problems for each of seeds 7, 17 and 27. The accuracy gain column is the paired change in percentage points from that seed’s warm-up. Times are arithmetic means in seconds. The rollout count includes any teacher preparation. [Per-seed scores, timings and settings](docs/smollm2-efficiency.json) · [Saved adapters and raw logs](https://github.com/yug-space/on-policy-distillation/releases/tag/smollm2-efficiency-v1)
+
+| Method | Correct, seeds 7 / 17 / 27 | Mean exact | Gain (pp) | Student (s) | Teacher prep (s) | Total training (s) | Sampled tokens |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| OPD, full vocabulary | 53 / 55 / 55 | 10.17% | +0.69 | 11.96 | 6.96 | 27.01 | 2,560 |
+| OPD, exact action KL | 58 / 58 / 59 | 10.92% | +1.44 | 10.69 | 5.52 | 22.82 | 2,560 |
+| OPD, sampled policy gradient | 52 / 59 / 57 | 10.49% | +1.00 | 10.63 | 5.52 | 22.76 | 2,560 |
+| OPSD | 37 / 24 / 37 | 6.12% | -3.37 | 13.16 | 0.00 | 21.24 | 2,560 |
+| SDPO | 47 / 52 / 48 | 9.18% | -0.31 | 11.82 | 0.00 | 19.90 | 2,560 |
+| REINFORCE | 66 / 64 / 46 | 10.99% | +1.50 | 24.95 | 0.00 | 33.03 | 10,240 |
+| RLOO | 64 / 64 / 48 | 10.99% | +1.50 | 27.60 | 0.00 | 35.68 | 10,240 |
+| GRPO | 37 / 48 / 52 | 8.55% | -0.94 | 21.79 | 0.00 | 29.87 | 5,120 |
+| MOPD | 67 / 52 / 63 | 11.36% | +1.87 | 13.55 | 39.14 | 60.77 | 18,944 |
+| SFT | 64 / 56 / 59 | 11.17% | +1.69 | 4.18 | 0.00 | 12.26 | 0 |
+
+### Output projection timing
+
+Across 128 alternating measurement pairs, the median dense-to-sliced forward time ratio was 1.030×. Minimum greedy action agreement was 100.0%. The largest absolute difference between the retained logits was 0. Each forward processed 64 prompts at two positions.
+
+The table below compares full student-update time across separate seed-7 training runs. A ratio above one favors slicing. Training times can also vary with kernel warm-up, thermal conditions and background activity. The forward benchmark alternated the order of the two configurations. The full training comparison used one run per configuration. SFT uses the same supervised student update in both runs, so its timing variation provides a control for run-to-run noise.
+
+| Method | Dense student (s) | Sliced student (s) | Dense / sliced | Correct, dense / sliced |
+| --- | ---: | ---: | ---: | --- |
+| OPD, full vocabulary | 11.44 | 12.52 | 0.914× | 53 / 53 |
+| OPD, exact action KL | 11.29 | 10.84 | 1.041× | 58 / 58 |
+| OPD, sampled policy gradient | 10.21 | 10.48 | 0.974× | 52 / 52 |
+| OPSD | 11.81 | 12.79 | 0.923× | 37 / 37 |
+| SDPO | 11.91 | 11.33 | 1.051× | 47 / 47 |
+| REINFORCE | 24.24 | 26.05 | 0.931× | 66 / 66 |
+| RLOO | 24.25 | 31.77 | 0.763× | 64 / 64 |
+| GRPO | 20.71 | 21.52 | 0.962× | 37 / 37 |
+| MOPD | 12.68 | 12.72 | 0.997× | 67 / 67 |
+| SFT | 3.69 | 3.29 | 1.121× | 64 / 64 |
+
+Each of the 40 exported adapters was loaded into the pinned base model and scored again on all 534 prompts. The replay matched exact, final-token and per-domain scores for every adapter.
+
 ## Original tiny Transformer experiment
 
 Four post-training algorithms in one small PyTorch codebase. The student generates its own continuation. Each method changes the teacher or the extra context it uses to score the next token.
