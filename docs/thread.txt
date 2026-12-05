@@ -1,0 +1,31 @@
+1/ I built on-policy distillation from scratch to see what actually changes between OPD, OPSD, SDPO and MOPD.
+
+One tiny Transformer. Four algorithms. One git commit per method so you can follow exactly where the training signal comes from.
+
+2/ The idea that made it click for me: let the student generate first.
+
+Then ask the teacher what it would predict after each prefix the student actually wrote, including its mistakes. Both models score those same prefixes.
+
+3/ OPD: freeze a separate teacher.
+
+The student rolls out. The teacher scores the next token at every student prefix. My implementation minimizes reverse KL, D_KL(student || teacher), across the whole vocabulary.
+
+4/ OPSD: same weights, two prompts.
+
+The student sees the question. The teacher also sees the verified solution. Both score the student's prefixes. I use Jensen–Shannon divergence and stop gradients through the teacher branch.
+
+5/ SDPO: let the attempt decide what feedback the teacher sees.
+
+The student tries. A verifier flags its first wrong step. A slowly moving copy of the student reads that feedback and scores the original prefixes. The student learns from those logits.
+
+6/ MOPD: one student, multiple specialists.
+
+I RL-train two teachers independently. A modular addition rollout goes to the addition teacher. Multiplication goes to the multiplication teacher. Each teacher grades the student on its own sampled prefixes.
+
+7/ The part I underestimated: the teacher can teach the student about tokens it never sampled.
+
+If the student puts 30% on a candidate and the teacher puts 80% on it, full-vocabulary distillation still uses that signal. One rollout gives you an entire distribution at each step.
+
+8/ Toy results, 3 CPU seeds, 534 held-out prompts. Exact match: SFT 93.6%, OPD 83.6%, OPSD 44.3%, SDPO 30.3%, MOPD 71.3%. SFT won. OPSD swung from 7.3% to 83.0% across seeds. I wanted to see those failures too.
+
+9/ The repo walks through SFT → OPD → OPSD → SDPO → MOPD, one commit at a time. It includes the CPU experiment, research notes and the editable Excalidraw. The useful diff is what the teacher sees.
