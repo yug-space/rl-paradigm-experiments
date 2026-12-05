@@ -13,6 +13,8 @@ from torch.nn import functional as F
 from smollm2 import restore, snapshot
 
 
+ACTION_OPD = ("opd_action_kl", "opd_policy_gradient")
+EXTERNAL_TEACHER = ("opd", *ACTION_OPD)
 SYMBOLS = "0123456789A"  # A encodes residue 10 as one token.
 
 
@@ -56,6 +58,15 @@ def make_data(tokenizer):
     return train, held_out
 
 
+def sampled_reverse_kl_loss(student_logp, teacher_logp, actions):
+    """Token-local policy gradient with the stopped teacher/student log-ratio as advantage."""
+    selected = actions.unsqueeze(-1)
+    logp = student_logp.gather(-1, selected)
+    logq = teacher_logp.gather(-1, selected)
+    advantage = (logq - logp).detach()
+    return -(advantage * logp).mean()
+
+
 class Experiment:
     def __init__(self, model, parameters, tokenizer, args, device):
         self.model = model
@@ -96,9 +107,14 @@ class Experiment:
                 return logits.argmax(dim=-1).cpu()
             return torch.multinomial(logits.cpu().softmax(-1), 1, generator=self.sampler).squeeze(-1)
 
-        first = pick(self.score(prompts, constrained=True)[:, 0])
+        def next_scores(first=None):
+            if self.args.rollout_head == "dense":
+                return self.score(prompts, first).index_select(-1, self.symbols)
+            return self.score(prompts, first, constrained=True)
+
+        first = pick(next_scores()[:, 0])
         first_tokens = self.symbol_lookup[first].tolist()
-        second = pick(self.score(prompts, first_tokens, constrained=True)[:, 1])
+        second = pick(next_scores(first_tokens)[:, 1])
         return torch.stack((first, second), dim=1)
 
     def supervised(self, prompts, targets):
@@ -150,7 +166,10 @@ class Experiment:
         costs = {}
         self.rng.seed(self.args.seed + 2)
         for method in ("opd", "mopd"):
-            if method not in self.args.methods:
+            consumers = [name for name in self.args.methods if name in EXTERNAL_TEACHER] if method == "opd" else [
+                name for name in self.args.methods if name == "mopd"
+            ]
+            if not consumers:
                 continue
             synchronize(self.device)
             started = time.perf_counter()
@@ -166,7 +185,9 @@ class Experiment:
                     self.fit(subset, self.args.expert_steps, self.expert_loss, f"MOPD {domain} teacher")
                     experts[domain] = snapshot(self.parameters)
             synchronize(self.device)
-            costs[method] = (time.perf_counter() - started, self.sampled_tokens - tokens_before)
+            cost = (time.perf_counter() - started, self.sampled_tokens - tokens_before)
+            for consumer in consumers:
+                costs[consumer] = cost
         restore(self.parameters, warm)
         return teacher, experts, costs
 
@@ -215,9 +236,9 @@ class Experiment:
             return self.score([row.reference for row in batch], first)
         current = snapshot(self.parameters)
         try:
-            if method == "opd":
+            if method in EXTERNAL_TEACHER:
                 restore(self.parameters, teacher)
-                return self.score(prompts, first)
+                return self.score(prompts, first, constrained=method in ACTION_OPD)
             if method == "sdpo":
                 restore(self.parameters, ema)
                 feedback = []
@@ -260,8 +281,10 @@ class Experiment:
             first = self.symbol_lookup[rollouts[:, 0]].tolist()
             teacher_scores = self.teacher_logits(method, batch, prompts, first, rollouts,
                                                  teacher, experts, ema)
-            student = self.score(prompts, first).log_softmax(-1)
+            student = self.score(prompts, first, constrained=method in ACTION_OPD).log_softmax(-1)
             target = teacher_scores.log_softmax(-1)
+            if method == "opd_policy_gradient":
+                return sampled_reverse_kl_loss(student, target, rollouts.to(self.device))
             if method == "opsd":
                 mixture = student.logaddexp(target) - math.log(2)
                 divergence = (student.exp() * (student - mixture)

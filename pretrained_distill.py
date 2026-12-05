@@ -17,12 +17,12 @@ from safetensors.torch import save_file
 from tokenizers import Tokenizer
 import torch
 
-from methods import Experiment, make_data, synchronize
+from methods import ACTION_OPD, Experiment, make_data, synchronize
 from smollm2 import add_adapters, load_backbone, snapshot
 
 MODEL_ID = "HuggingFaceTB/SmolLM2-135M"
 REVISION = "93efa2f097d58c2a74874c7e644dbc9b0cee75a2"
-PRIMARY = ("opd", "opsd", "sdpo", "reinforce", "rloo", "grpo")
+PRIMARY = ("opd", *ACTION_OPD, "opsd", "sdpo", "reinforce", "rloo", "grpo")
 METHODS = (*PRIMARY, "mopd", "sft")
 
 
@@ -72,6 +72,8 @@ def main():
     parser.add_argument("--lr", type=float, default=0.001)
     parser.add_argument("--checkpoint", type=Path, help="Local directory with the base safetensors and tokenizer")
     parser.add_argument("--output", type=Path, required=True, help="New directory for metrics and adapters")
+    parser.add_argument("--rollout-head", choices=("dense", "sliced"), default="sliced",
+                        help="Project all vocabulary entries or only allowed symbols during generation")
     parser.add_argument("--methods", nargs="+", choices=METHODS, default=list(PRIMARY))
     args = parser.parse_args()
     if len(set(args.methods)) != len(args.methods):
@@ -115,7 +117,7 @@ def main():
         "device": chosen, "dtype": str(model.embed_tokens.weight.dtype), "torch_version": torch.__version__,
         "train_examples": len(train), "eval_examples": len(held_out),
         "rollout": "Two autoregressive tokens restricted to 0–9 and A (10).",
-        "distillation": "Full-vocabulary per-token loss on the student-sampled prefixes.",
+        "distillation": "Full vocabulary for OPD, OPSD, SDPO and MOPD. Action-KL and sampled policy-gradient OPD normalize over 11 legal actions.",
         "settings": {k: v for k, v in vars(args).items() if k not in ("output", "checkpoint")},
         "system": platform.system(), "machine": platform.machine(),
     }

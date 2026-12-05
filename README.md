@@ -10,24 +10,37 @@ Three Python files run the comparison on a pinned, pretrained SmolLM2 checkpoint
 | [methods.py](methods.py) | Modular arithmetic tasks, reward and distillation objectives, rollout sampling and exact-match scoring |
 | [pretrained_distill.py](pretrained_distill.py) | CLI, synchronized timings, output-head microbenchmark, adapter export and per-run JSONL |
 
-The student generates an intermediate residue and a final residue. Both must be correct for exact match. The split contains 2,128 training and 534 held-out prompts. The two operations are modular addition and multiplication, followed by addition, all modulo 11. Both output tokens are restricted to an 11-symbol alphabet. The distillation losses compare the full 49,152-token distributions on the student's sampled prefixes.
+The student generates an intermediate residue and a final residue. Both must be correct for exact match. The split contains 2,128 training and 534 held-out prompts. The two operations are modular addition and multiplication, followed by addition, all modulo 11. Both output tokens are restricted to an 11-symbol alphabet. The original distillation methods compare the full 49,152-token distributions at each student prefix. Two additional OPD variants use the same 11-action distribution as the rollout sampler.
 
 Use Python 3.11 or later and uv. This command reproduces the evaluation schedule. The first invocation downloads the pinned base weights. Each output directory must be new.
 
 ```sh
+run_suite () {
+  seed="$1"
+  tag="$2"
+  head="$3"
+  shift 3
+  uv run pretrained_distill.py --seed "$seed" --output "runs/$tag-$seed" \
+    --rollout-head "$head" --methods "$@" --warmup 120 --teacher-steps 120 \
+    --expert-steps 64 --steps 80 --batch-size 16 --eval-batch-size 64
+}
 for seed in 7 17 27; do
-  uv run pretrained_distill.py --seed "$seed" --output "runs/comparison-$seed" \
-    --methods opd opsd sdpo reinforce rloo grpo mopd sft \
-    --warmup 120 --teacher-steps 120 --expert-steps 64 --steps 80 \
-    --batch-size 16 --eval-batch-size 64
+  run_suite "$seed" comparison sliced opd opsd sdpo reinforce rloo grpo mopd sft
 done
+for seed in 7 17 27; do
+  run_suite "$seed" variants sliced opd_action_kl opd_policy_gradient
+done
+run_suite 7 dense dense opd opsd sdpo reinforce rloo grpo mopd sft
+run_suite 7 dense-variants dense opd_action_kl opd_policy_gradient
 ```
 
-All methods start from the same supervised warm-up for a given seed. Rank-8 adapters train the query and value projections in the final eight attention layers. Each student receives 80 optimizer updates. The default selection includes OPD, OPSD, SDPO, REINFORCE, RLOO and GRPO. The command above also measures the multi-teacher method and the supervised control.
+All methods start from the same supervised warm-up for a given seed. Rank-8 adapters train the query and value projections in the final eight attention layers. Each student receives 80 optimizer updates. The default selection includes the three OPD objectives, OPSD, SDPO, REINFORCE, RLOO and GRPO. The command above also measures the multi-teacher method and the supervised control.
 
 | Method | Signal used for the student update |
 | --- | --- |
 | OPD | Full-vocabulary reverse KL to a separate teacher given 120 extra supervised updates |
+| OPD action KL | Exact reverse KL on the 11 legal actions, with the same frozen OPD teacher |
+| OPD policy gradient | Use the sampled action’s detached teacher-minus-student log probability as its per-token advantage on the same 11-action policy |
 | OPSD | Jensen–Shannon divergence to the same weights given the verified solution |
 | SDPO | Reverse KL to an EMA self-teacher given the first-error correction or a pass signal |
 | REINFORCE | Sample four traces per prompt and weight the log probability of each trace by its reward |
@@ -36,9 +49,11 @@ All methods start from the same supervised warm-up for a given seed. Rank-8 adap
 | MOPD | Independently train two domain teachers with RLOO for 64 updates each, then route each student trace to the matching teacher |
 | SFT | Cross-entropy against both correct trace tokens |
 
+The sampled OPD variant follows the token-local log-ratio update described by Thinking Machines. At a fixed prefix, its expected gradient matches exact reverse KL on the same action set. The action-KL control lets us compare the two estimators with identical normalization, teacher preparation and student update budgets. [On-policy distillation](https://thinkingmachines.ai/blog/on-policy-distillation/)
+
 Reward-based methods receive 0.25 per correct symbol and another 0.5 for an exact trace. GRPO makes two updates on the same sampled group. This gives 40 collection rounds at the 80-update budget. REINFORCE and RLOO each collect 80 fresh groups. The student update count is matched across methods. Rollout counts and supervision budgets vary. [GRPO paper](https://arxiv.org/abs/2402.03300) · [RLOO paper](https://arxiv.org/abs/2402.14740)
 
-Training time includes shared warm-up, method-specific teacher preparation and student updates. Evaluation, weight download, disk writes and the microbenchmark are excluded. The microbenchmark measures a full model forward at two fixed scoring positions, projecting onto all vocabulary entries or just the 11 allowed symbols. It warms both paths, synchronizes the device, alternates order for 16 measurement pairs and records logit differences and greedy action agreement.
+Training time includes shared warm-up, method-specific teacher preparation and student updates. Evaluation, weight download, disk writes and the microbenchmark are excluded. The microbenchmark measures a full model forward at two fixed scoring positions, projecting onto all vocabulary entries or just the 11 allowed symbols. The dense training ablation changes the output projection used to generate symbols. The scoring and optimization objectives for a given method stay identical across both modes. The microbenchmark warms both paths, synchronizes the device, alternates order for 16 measurement pairs and records logit differences and greedy action agreement.
 
 ## Original tiny Transformer experiment
 
