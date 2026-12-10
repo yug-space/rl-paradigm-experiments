@@ -1,5 +1,7 @@
 # On-policy training experiments
 
+[Read the experiment write-up and browse all ten implementations](docs/post-training-experiments.md).
+
 ## SmolLM2-135M benchmark
 
 Three Python files run the comparison on a pinned, pretrained SmolLM2 checkpoint.
