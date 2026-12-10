@@ -25,6 +25,8 @@ from safetensors.torch import save_file
 from tokenizers import Tokenizer
 from torch.nn import functional as F
 
+from algorithms import grpo, opd_policy_gradient, opsd, reinforce, rloo, sdpo
+from algorithms._distillation import reverse_kl
 from methods import ACTION_OPD, EXTERNAL_TEACHER, synchronize
 from pretrained_distill import MODEL_ID, REVISION
 from smollm2 import add_adapters, load_backbone, restore, snapshot
@@ -271,11 +273,9 @@ class Trial:
         ).reshape(-1, 4)
         adv = rewards
         if method == "rloo":
-            adv = rewards - (rewards.sum(1, keepdim=True) - rewards) / 3
+            adv = rloo.leave_one_out_advantage(rewards)
         if method == "grpo":
-            adv = (rewards - rewards.mean(1, keepdim=True)) / (
-                rewards.std(1, keepdim=True) + 1e-4
-            )
+            adv = grpo.group_advantage(rewards)
         act, mask = self.indices(t)
 
         def selected():
@@ -285,12 +285,10 @@ class Trial:
             with torch.no_grad():
                 old = selected()
             for _ in range(2):
-                ratio = (selected() - old).exp()
-                a = adv.reshape(-1, 1)
-                obj = torch.minimum(ratio * a, ratio.clamp(0.8, 1.2) * a)
+                obj = grpo.clipped_objective(selected(), old, adv.reshape(-1, 1))
                 self.update(opt, -((obj * mask).sum(1) / mask.sum(1)).mean())
         else:
-            self.update(opt, -((selected() * mask).sum(1) * adv.flatten()).mean())
+            self.update(opt, reinforce.trajectory_loss(selected() * mask, adv))
 
     def distill(self, rows, opt, method, teacher, ema):
         batch = self.batch(rows)
@@ -332,22 +330,14 @@ class Trial:
         lp = self.score(p, t, small)
         act, mask = self.indices(t)
         if method == "opd_policy_gradient":
-            selected = lp.gather(-1, act[:, :, None]).squeeze(-1)
-            advantage = (q.gather(-1, act[:, :, None]).squeeze(-1) - selected).detach()
-            loss = -(selected * advantage)[mask].mean()
+            loss = opd_policy_gradient.sampled_reverse_kl_loss(lp, q, act, mask)
         elif method == "opsd":
-            mix = lp.logaddexp(q) - math.log(2)
-            loss = (
-                (0.5 * (lp.exp() * (lp - mix) + q.exp() * (q - mix)))
-                .sum(-1)[mask]
-                .mean()
-            )
+            loss = opsd.jensen_shannon(lp, q, mask)
         else:
-            loss = (lp.exp() * (lp - q)).sum(-1)[mask].mean()
+            loss = reverse_kl(lp, q, mask)
         self.update(opt, loss)
         if method == "sdpo":
-            for name, x in ema.items():
-                x.lerp_(self.params[name].detach(), 0.01)
+            sdpo.update_teacher(ema, self.params)
 
     @torch.no_grad()
     def evaluate(self, test):

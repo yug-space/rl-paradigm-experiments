@@ -1,15 +1,27 @@
 """Arithmetic traces and student training objectives."""
 
 from dataclasses import dataclass
+from functools import partial
 from itertools import product
-import math
 import random
 import time
 
 import torch
 from torch import nn
-from torch.nn import functional as F
 
+from algorithms import (
+    grpo,
+    mopd,
+    opd,
+    opd_action_kl,
+    opd_policy_gradient,
+    opsd,
+    reinforce,
+    rloo,
+    sdpo,
+    sft,
+)
+from algorithms.opd_policy_gradient import sampled_reverse_kl_loss as sampled_reverse_kl_loss
 from smollm2 import restore, snapshot
 
 
@@ -56,15 +68,6 @@ def make_data(tokenizer):
         split = held_out if (min(a, b) + 3 * max(a, b) + 7 * c) % 5 == 0 else train
         split.append(example)
     return train, held_out
-
-
-def sampled_reverse_kl_loss(student_logp, teacher_logp, actions):
-    """Token-local policy gradient with the stopped teacher/student log-ratio as advantage."""
-    selected = actions.unsqueeze(-1)
-    logp = student_logp.gather(-1, selected)
-    logq = teacher_logp.gather(-1, selected)
-    advantage = (logq - logp).detach()
-    return -(advantage * logp).mean()
 
 
 class Experiment:
@@ -117,11 +120,6 @@ class Experiment:
         second = pick(next_scores(first_tokens)[:, 1])
         return torch.stack((first, second), dim=1)
 
-    def supervised(self, prompts, targets):
-        first = self.symbol_lookup[targets[:, 0]].tolist()
-        logits = self.score(prompts, first)
-        return F.cross_entropy(logits.flatten(0, 1), self.symbols[targets.to(self.device)].flatten())
-
     def step(self, optimizer, loss):
         if not torch.isfinite(loss.detach()).item():
             raise FloatingPointError(f"Nonfinite loss: {loss.detach().item()}")
@@ -152,15 +150,11 @@ class Experiment:
                 prompts = [row.feedback[self.rng.randrange(3)] for row in batch]
             else:
                 prompts = [row.prompt for row in batch]
-            return self.supervised(prompts, targets)
+            return sft.cross_entropy(self, prompts, targets)
 
         self.fit(rows, self.args.warmup, loss, "warm-up")
 
     def prepare_teachers(self, rows, warm):
-        def sft(batch, _):
-            return self.supervised([row.prompt for row in batch],
-                                   torch.tensor([row.target for row in batch]))
-
         teacher = None
         experts = {}
         costs = {}
@@ -176,14 +170,13 @@ class Experiment:
             tokens_before = self.sampled_tokens
             if method == "opd":
                 restore(self.parameters, warm)
-                self.fit(rows, self.args.teacher_steps, sft, "OPD teacher")
+                self.fit(
+                    rows, self.args.teacher_steps,
+                    lambda batch, _: sft.loss(self, batch), "OPD teacher",
+                )
                 teacher = snapshot(self.parameters)
             else:
-                for domain in ("add", "multiply"):
-                    restore(self.parameters, warm)
-                    subset = [row for row in rows if row.domain == domain]
-                    self.fit(subset, self.args.expert_steps, self.expert_loss, f"MOPD {domain} teacher")
-                    experts[domain] = snapshot(self.parameters)
+                experts = mopd.train_experts(self, rows, warm)
             synchronize(self.device)
             cost = (time.perf_counter() - started, self.sampled_tokens - tokens_before)
             for consumer in consumers:
@@ -205,59 +198,6 @@ class Experiment:
         logits = self.score(prompts, first, constrained=True)
         return logits.log_softmax(-1).gather(-1, traces.to(self.device).unsqueeze(-1)).squeeze(-1)
 
-    def reinforce_loss(self, batch, leave_one_out):
-        prompts, traces, rewards = self.reward_batch(batch)
-        if leave_one_out:
-            others = (rewards.sum(dim=1, keepdim=True) - rewards) / (rewards.shape[1] - 1)
-            rewards = rewards - others
-        logps = self.action_logprobs(prompts, traces)
-        return -(logps.sum(dim=1) * rewards.flatten().to(self.device)).mean()
-
-    def expert_loss(self, batch, _):
-        return self.reinforce_loss(batch, leave_one_out=True)
-
-    def grpo_updates(self, batch, optimizer, epochs):
-        prompts, traces, rewards = self.reward_batch(batch)
-        advantage = (rewards - rewards.mean(1, keepdim=True)) / (rewards.std(1, keepdim=True) + 1e-4)
-        advantage = advantage.flatten().to(self.device)[:, None]
-        with torch.no_grad():
-            old_logps = self.action_logprobs(prompts, traces)
-        # Two passes per sampled group; beta=0 disables reference-policy KL.
-        for _ in range(epochs):
-            logps = self.action_logprobs(prompts, traces)
-            ratio = (logps - old_logps).exp()
-            clipped = ratio.clamp(0.8, 1.2)
-            objective = torch.minimum(ratio * advantage, clipped * advantage)
-            self.step(optimizer, -objective.mean())
-
-    @torch.no_grad()
-    def teacher_logits(self, method, batch, prompts, first, rollouts, teacher, experts, ema):
-        if method == "opsd":
-            return self.score([row.reference for row in batch], first)
-        current = snapshot(self.parameters)
-        try:
-            if method in EXTERNAL_TEACHER:
-                restore(self.parameters, teacher)
-                return self.score(prompts, first, constrained=method in ACTION_OPD)
-            if method == "sdpo":
-                restore(self.parameters, ema)
-                feedback = []
-                for row, sampled in zip(batch, rollouts.tolist(), strict=True):
-                    index = 0 if sampled[0] != row.target[0] else 1 if sampled[1] != row.target[1] else 2
-                    feedback.append(row.feedback[index])
-                return self.score(feedback, first)
-            results = torch.empty(len(batch), 2, self.model.embed_tokens.num_embeddings,
-                                  device=self.device)
-            for domain, weights in experts.items():
-                indices = [i for i, row in enumerate(batch) if row.domain == domain]
-                if indices:
-                    restore(self.parameters, weights)
-                    logits = self.score([prompts[i] for i in indices], [first[i] for i in indices])
-                    results[torch.tensor(indices, device=self.device)] = logits
-            return results
-        finally:
-            restore(self.parameters, current)
-
     def train_student(self, method, rows, warm, teacher, experts):
         restore(self.parameters, warm)
         self.rng.seed(self.args.seed + 3)
@@ -265,43 +205,28 @@ class Experiment:
         ema = snapshot(self.parameters) if method == "sdpo" else None
 
         if method == "grpo":
-            optimizer = torch.optim.AdamW(self.parameters.values(), lr=self.args.lr)
-            for step in range(0, self.args.steps, 2):
-                batch = self.rng.choices(rows, k=self.args.batch_size)
-                self.grpo_updates(batch, optimizer, min(2, self.args.steps - step))
+            grpo.train(self, rows)
             return
 
-        def loss(batch, _):
-            if method in ("reinforce", "rloo"):
-                return self.reinforce_loss(batch, leave_one_out=method == "rloo")
-            prompts = [row.prompt for row in batch]
-            if method == "sft":
-                return self.supervised(prompts, torch.tensor([row.target for row in batch]))
-            rollouts = self.rollout(prompts, sample=True)
-            first = self.symbol_lookup[rollouts[:, 0]].tolist()
-            teacher_scores = self.teacher_logits(method, batch, prompts, first, rollouts,
-                                                 teacher, experts, ema)
-            student = self.score(prompts, first, constrained=method in ACTION_OPD).log_softmax(-1)
-            target = teacher_scores.log_softmax(-1)
-            if method == "opd_policy_gradient":
-                return sampled_reverse_kl_loss(student, target, rollouts.to(self.device))
-            if method == "opsd":
-                mixture = student.logaddexp(target) - math.log(2)
-                divergence = (student.exp() * (student - mixture)
-                              + target.exp() * (target - mixture)) * 0.5
-            else:
-                divergence = student.exp() * (student - target)
-            return divergence.sum(-1).mean()
+        objective = {
+            "opd": partial(opd.loss, teacher=teacher),
+            "opd_action_kl": partial(opd_action_kl.loss, teacher=teacher),
+            "opd_policy_gradient": partial(opd_policy_gradient.loss, teacher=teacher),
+            "opsd": opsd.loss,
+            "sdpo": partial(sdpo.loss, ema=ema),
+            "mopd": partial(mopd.loss, experts=experts),
+            "reinforce": reinforce.loss,
+            "rloo": rloo.loss,
+            "sft": sft.loss,
+        }[method]
 
         optimizer = torch.optim.AdamW(self.parameters.values(), lr=self.args.lr)
         started = time.perf_counter()
         for step in range(1, self.args.steps + 1):
             batch = self.rng.choices(rows, k=self.args.batch_size)
-            value = self.step(optimizer, loss(batch, step))
+            value = self.step(optimizer, objective(self, batch))
             if ema is not None:
-                with torch.no_grad():
-                    for name, param in self.parameters.items():
-                        ema[name].lerp_(param, 0.01)
+                sdpo.update_teacher(ema, self.parameters)
             if step == 1 or step % max(1, self.args.steps // 4) == 0 or step == self.args.steps:
                 print(f"{method} {step}/{self.args.steps} loss={value:.4f} "
                       f"elapsed={time.perf_counter() - started:.1f}s", flush=True)
